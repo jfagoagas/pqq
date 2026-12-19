@@ -1,0 +1,14 @@
+# Binaries
+/pqq
+/dist/
+*.exe
+*.test
+
+# Test and coverage output
+coverage.out
+*.prof
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
