@@ -11,8 +11,7 @@ cloudflare.com:443  ready      TLS 1.3  X25519MLKEM768  X25519MLKEM768
 github.com:443      not-ready  TLS 1.3  x25519          -
 ```
 
-> [!NOTE]
-> pqq is at an early stage: the scanner is a CLI command, and the interactive TUI is not written yet.
+`pqq tui` shows the same scan as an interactive table, with the groups and the certificate chain of the selected target.
 
 ## Why key exchange first
 
@@ -47,6 +46,30 @@ cat hosts.txt | pqq scan -                 # targets from stdin, one per line; #
 | `-c` | `8` | Targets scanned at the same time |
 
 The exit status is 0 when every target was scanned, 1 when a target had an error, 2 for a bad command line, and 130 when interrupted. The verdict does not change the exit status.
+
+## The TUI
+
+```sh
+pqq tui cloudflare.com github.com example.org:8443
+pqq tui                # opens on the prompt to add targets
+```
+
+The table fills in as the scans finish. The details box under it shows, for the selected target, the negotiated handshake, every group probed (supported, no clear answer, not supported) and the certificate chain with its key and signature algorithms.
+
+| Key | Action |
+|---|---|
+| `a` | Add targets, separated by spaces or commas |
+| `r` / `R` | Scan the selected target again, or all of them |
+| `x` | Remove the selected target |
+| `/` | Filter by target, verdict or group; `enter` keeps the filter, `esc` clears it |
+| `o` | Sort: order added, verdict (worst first), target |
+| `enter` | Show or hide the details |
+| `↑` `↓` `j` `k` `pgup` `pgdn` | Move |
+| `q` / `ctrl+c` | Quit |
+
+`-timeout` and `-c` work as in `pqq scan`. The mouse is left to the terminal, so text can be selected and copied the usual way. Targets come from the arguments or the prompt; to read them from stdin, use `pqq scan -`.
+
+On a terminal too short for both, the details box gives way to the table.
 
 ## How it works
 

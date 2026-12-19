@@ -1,6 +1,7 @@
 // Command pqq checks whether TLS listeners are ready for post-quantum cryptography.
 //
 //	pqq scan [flags] <target>...   check HTTPS listeners; "-" reads targets from stdin
+//	pqq tui  [flags] [target]...   interactive: targets, verdicts and the detail of each
 //	pqq version                    print the version
 package main
 
@@ -21,18 +22,39 @@ import (
 	"text/tabwriter"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/jfagoagas/pqq/internal/probe"
+	"github.com/jfagoagas/pqq/internal/tui"
 )
 
 const usage = `pqq: check post-quantum readiness of TLS listeners
 
 Usage:
   pqq scan [flags] <target>...   check HTTPS listeners; "-" reads targets from stdin
+  pqq tui  [flags] [target]...   interactive: targets, verdicts and the detail of each
   pqq version                    print the version
 
 A target is a host, host:port, [ipv6]:port or an https URL. The port defaults to 443.
 
-Run "pqq scan -h" for flags.
+Run "pqq <command> -h" for flags.
+`
+
+const tuiUsage = `Usage: pqq tui [flags] [target]...
+
+Opens the interactive view and scans the targets. Without targets it opens on
+the prompt to add some.
+
+Keys:
+  a          add targets (separated by spaces or commas)
+  r, R       scan the selected target again, or all of them
+  x          remove the selected target
+  /          filter by target, verdict or group
+  o          sort: order added, verdict (worst first), target
+  enter      show or hide the details
+  q, ctrl+c  quit
+
+Flags:
 `
 
 const scanUsage = `Usage: pqq scan [flags] <target>...
@@ -57,6 +79,7 @@ Flags:
 var (
 	scanTarget = probe.Scan
 	stdin      = io.Reader(os.Stdin)
+	runProgram = runTeaProgram
 )
 
 var outputs = []string{"table", "json"}
@@ -93,6 +116,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "scan":
 		err = runScan(ctx, args[1:], stdout)
+	case "tui":
+		err = runTUI(ctx, args[1:], stdout)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -110,7 +135,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case errors.As(err, &ue):
 		fmt.Fprintf(stderr, "pqq: %v\n", err)
 		return 2
-	case ctx.Err() != nil:
+	case args[0] == "scan" && ctx.Err() != nil:
 		// Interrupted: the output is partial.
 		return 130
 	case errors.Is(err, errTargetsFailed):
@@ -122,29 +147,97 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// parseFlags parses args. -h prints the command usage and the flags to stdout
+// and returns flag.ErrHelp; any other parse error is a usageError. The flag
+// package would print both itself, on every error: it is silenced, so each
+// message is printed once, by run.
+func parseFlags(fs *flag.FlagSet, args []string, stdout io.Writer, usage string) error {
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	err := fs.Parse(args)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(stdout, usage)
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+		return err
+	case err != nil:
+		return usageError{err}
+	}
+	return nil
+}
+
+// checkScanFlags rejects bad values before any network work, or before the TUI
+// takes over the terminal.
+func checkScanFlags(timeout time.Duration, concurrency int) error {
+	switch {
+	case timeout <= 0:
+		return usageErrorf("-timeout must be positive")
+	case concurrency < 1:
+		return usageErrorf("-c must be at least 1")
+	}
+	return nil
+}
+
+func runTUI(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	timeout := fs.Duration("timeout", 10*time.Second, "time limit for each connection")
+	concurrency := fs.Int("c", 8, "targets scanned at the same time")
+	if err := parseFlags(fs, args, stdout, tuiUsage); err != nil {
+		return err
+	}
+	if err := checkScanFlags(*timeout, *concurrency); err != nil {
+		return err
+	}
+	// Targets are optional here: without one the TUI opens on the add prompt.
+	targets := make([]probe.Target, fs.NArg())
+	for i, a := range fs.Args() {
+		if a == "-" {
+			// The TUI reads its keys from the terminal on stdin.
+			return usageErrorf(`tui takes targets as arguments, not from stdin (use "pqq scan -")`)
+		}
+		t, err := probe.ParseTarget(a)
+		if err != nil {
+			return usageError{err}
+		}
+		targets[i] = t
+	}
+
+	opts := probe.Options{Timeout: *timeout}
+	model := tui.New(ctx, tui.Options{
+		Targets:     targets,
+		Concurrency: *concurrency,
+		Scan: func(ctx context.Context, t probe.Target) probe.Result {
+			return scanTarget(ctx, t, opts)
+		},
+	})
+	return runProgram(ctx, model)
+}
+
+func runTeaProgram(ctx context.Context, model tea.Model) error {
+	_, err := tea.NewProgram(model, tea.WithContext(ctx)).Run()
+	// SIGTERM cancels ctx and Bubble Tea reports that as "killed". It wraps
+	// panics in ErrProgramKilled too, so only a cancelled context counts as a
+	// clean exit.
+	if errors.Is(err, tea.ErrProgramKilled) && !errors.Is(err, tea.ErrProgramPanic) && ctx.Err() != nil {
+		return nil //nolint:nilerr // a SIGTERM-cancelled TUI is a clean exit, see above
+	}
+	return err
+}
+
 func runScan(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	fs.SetOutput(io.Discard) // errors and usage are printed here, once
 	output := fs.String("o", "table", "output format: "+strings.Join(outputs, ", "))
 	timeout := fs.Duration("timeout", 10*time.Second, "time limit for each connection")
 	concurrency := fs.Int("c", 8, "targets scanned at the same time")
-	fs.Usage = func() {} // flag calls it on every parse error; -h is handled below
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(stdout, scanUsage)
-			fs.SetOutput(stdout)
-			fs.PrintDefaults()
-			return err
-		}
-		return usageError{err}
+	if err := parseFlags(fs, args, stdout, scanUsage); err != nil {
+		return err
 	}
-	switch {
-	case !slices.Contains(outputs, *output):
+	if !slices.Contains(outputs, *output) {
 		return usageErrorf("-o %q: want one of %s", *output, strings.Join(outputs, ", "))
-	case *timeout <= 0:
-		return usageErrorf("-timeout must be positive")
-	case *concurrency < 1:
-		return usageErrorf("-c must be at least 1")
+	}
+	if err := checkScanFlags(*timeout, *concurrency); err != nil {
+		return err
 	}
 
 	targets, err := readTargets(fs.Args())

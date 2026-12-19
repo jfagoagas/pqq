@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/jfagoagas/pqq/internal/probe"
 )
@@ -201,5 +204,66 @@ func TestScanTargetsFromStdin(t *testing.T) {
 
 	if code, _, stderr := runCLI(t, "\n# nothing\n", "scan", "-"); code != 2 || !strings.Contains(stderr, "no targets") {
 		t.Errorf("empty stdin: code = %d, stderr = %q", code, stderr)
+	}
+}
+
+func TestTUICommand(t *testing.T) {
+	fakeScan(t)
+	orig := runProgram
+	t.Cleanup(func() { runProgram = orig })
+	var started []tea.Model
+	runProgram = func(_ context.Context, m tea.Model) error {
+		started = append(started, m)
+		return nil
+	}
+
+	tests := []struct {
+		name       string
+		args       []string
+		code       int
+		wantStdout string
+		wantStderr string
+		starts     bool
+	}{
+		{"no targets opens the prompt", []string{"tui"}, 0, "", "", true},
+		{"targets", []string{"tui", "ready.test", "old.test:8443"}, 0, "", "", true},
+		{"help", []string{"tui", "-h"}, 0, "Keys:", "", false},
+		{"bad flag", []string{"tui", "-nope"}, 2, "", "flag provided but not defined", false},
+		{"bad timeout", []string{"tui", "-timeout", "-1s"}, 2, "", "-timeout", false},
+		{"bad concurrency", []string{"tui", "-c", "0"}, 2, "", "-c must", false},
+		{"bad target", []string{"tui", "ready.test", "http://x.test"}, 2, "", "only https", false},
+		{"stdin is not a target source", []string{"tui", "-"}, 2, "", "not from stdin", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started = nil
+			code, stdout, stderr := runCLI(t, "", tt.args...)
+			if code != tt.code {
+				t.Errorf("exit code = %d, want %d", code, tt.code)
+			}
+			if !strings.Contains(stdout, tt.wantStdout) || (tt.wantStdout == "" && stdout != "") {
+				t.Errorf("stdout = %q, want it to contain %q", stdout, tt.wantStdout)
+			}
+			if !strings.Contains(stderr, tt.wantStderr) || (tt.wantStderr == "" && stderr != "") {
+				t.Errorf("stderr = %q, want it to contain %q", stderr, tt.wantStderr)
+			}
+			// A bad command line must be rejected before the terminal is taken over.
+			if (len(started) == 1) != tt.starts {
+				t.Errorf("program started %d times, want started = %v", len(started), tt.starts)
+			}
+		})
+	}
+
+	// A failing program is a failed command.
+	runProgram = func(context.Context, tea.Model) error { return errors.New("no terminal") }
+	if code, _, stderr := runCLI(t, "", "tui"); code != 1 || !strings.Contains(stderr, "no terminal") {
+		t.Errorf("code = %d, stderr = %q", code, stderr)
+	}
+	// An interrupted TUI that returned cleanly exits 0, unlike an interrupted scan.
+	runProgram = func(context.Context, tea.Model) error { return nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code := run(ctx, []string{"tui"}, io.Discard, io.Discard); code != 0 {
+		t.Errorf("exit code = %d for a cancelled TUI, want 0", code)
 	}
 }
