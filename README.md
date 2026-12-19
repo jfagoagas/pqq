@@ -4,21 +4,68 @@ A post-quantum readiness checker for TLS listeners, for the terminal.
 
 Point `pqq` at a host and it reports whether the HTTPS listener can negotiate a post-quantum key exchange, which groups it supports, and which one a modern client gets.
 
+```console
+$ pqq scan cloudflare.com github.com
+TARGET              VERDICT    TLS      NEGOTIATED      PQ GROUPS SUPPORTED
+cloudflare.com:443  ready      TLS 1.3  X25519MLKEM768  X25519MLKEM768
+github.com:443      not-ready  TLS 1.3  x25519          -
+```
+
 > [!NOTE]
-> pqq is at the scaffolding stage: the repository, CI and release pipeline exist, the scanner does not yet. The only command today is `pqq version`.
+> pqq is at an early stage: the scanner is a CLI command, and the interactive TUI is not written yet.
 
 ## Why key exchange first
 
 A TLS session recorded today can be decrypted later by whoever holds a quantum computer, unless the key exchange was post-quantum. Signatures are different: forging one needs the quantum computer at the time of the connection. pqq therefore grades a listener on its key exchange and reports the certificate and signature algorithms as information.
 
-## Planned verdicts
+## Verdicts
 
 | Verdict | Meaning |
 |---|---|
-| ready | A post-quantum or hybrid group is negotiated when the client offers one |
-| capable, not preferred | The server supports a post-quantum group but picks a classical one when both are offered |
-| not ready | TLS 1.3 without any post-quantum group |
-| blocked | TLS 1.2 at most: post-quantum key exchange needs a protocol upgrade first |
+| `ready` | A modern client negotiates a post-quantum key exchange |
+| `capable` | The server supports a post-quantum group, but a modern client that offers one still gets a classical group |
+| `not-ready` | TLS 1.3 without any post-quantum group |
+| `blocked` | TLS 1.2 at most: post-quantum key exchange needs a protocol upgrade first |
+| `inconclusive` | A classical group was negotiated, and some post-quantum probes got no clear answer |
+| `error` | The target could not be scanned |
+
+A post-quantum group is a hybrid (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `curveSM2MLKEM768`) or ML-KEM alone (`MLKEM512`, `MLKEM768`, `MLKEM1024`). The two pre-standard Kyber drafts are probed and reported, but they don't count: current clients no longer offer them.
+
+## Usage
+
+```sh
+pqq scan example.org                       # port 443
+pqq scan example.org:8443 https://example.net/ '[2001:db8::1]:443'
+pqq scan -o json example.org | jq .        # one JSON object per target, with every group probed
+cat hosts.txt | pqq scan -                 # targets from stdin, one per line; # starts a comment
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-o` | `table` | Output format: `table` or `json` |
+| `-timeout` | `10s` | Time limit for each connection |
+| `-c` | `8` | Targets scanned at the same time |
+
+The exit status is 0 when every target was scanned, 1 when a target had an error, 2 for a bad command line, and 130 when interrupted. The verdict does not change the exit status.
+
+## How it works
+
+A scan makes two kinds of connection to each target.
+
+The first is one full TLS handshake with Go's `crypto/tls` and its default settings, which offer the three standard hybrid groups first. It shows what a modern client gets: the protocol version, the negotiated group, and the certificate chain.
+
+The second is one probe per group in the table (16 today). Each probe sends a TLS 1.3 ClientHello that lists a single group and no key share for it, which RFC 8446 allows as a way to ask the server to pick a group. A server that supports the group answers with a HelloRetryRequest that names it. A server that doesn't has no group in common with the client and answers with a `handshake_failure` alert. Both answers are in cleartext, so the probe needs no key material, and it works for groups that Go doesn't implement, such as ML-KEM alone. pqq closes the connection after reading the answer.
+
+`capable` comes from comparing the two: a post-quantum group passed its probe, and the full handshake still ended on a classical group.
+
+## Limitations
+
+- HTTPS over TCP only. QUIC (HTTP/3), STARTTLS protocols and SSH are not scanned.
+- The certificate is not verified, on purpose: pqq reports how a listener is configured, including one with an expired or private-CA certificate. Don't use its output as proof of who answered.
+- Certificates and signature algorithms are reported in the JSON output, not graded. Go has no ML-DSA support yet, so the full handshake fails against a server that only has a post-quantum certificate, and that target is reported as `error`.
+- A server that rejects a ClientHello without a key share gives `unknown` for every probe. If it also negotiates a classical group, the verdict is `inconclusive`.
+- One scan opens 17 connections to a TLS 1.3 target, four at a time. A rate limiter in front of the target can turn probes into `unknown`.
+- A middlebox between you and the target can change the answer. The verdict describes the path from where pqq runs.
 
 ## Install
 
@@ -83,7 +130,12 @@ go build .
 
 ```sh
 go test -race ./...
+PQQ_LIVE=1 go test -run TestLive -v ./internal/probe/   # scans a few public servers and logs every probe
 ```
+
+Unit tests run against local `crypto/tls` servers on the loopback interface; nothing touches the network unless `PQQ_LIVE` is set. `PQQ_LIVE_TARGETS=host1,host2:8443` replaces the default list.
+
+To probe another group, add a row to `Groups` in `internal/probe/groups.go` with its IANA codepoint. The prober needs no code for it.
 
 ### Lint and secret scanning
 
